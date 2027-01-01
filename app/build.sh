@@ -62,7 +62,7 @@ codesign -d --entitlements - "$APP" 2>&1 | sed -n '1,20p' || true
 if [ "$TEST" = 1 ]; then
   echo
   echo "== selftest =="
-  "$APP/Contents/MacOS/macfeel" --selftest || true
+  "$APP/Contents/MacOS/macfeel" --selftest
   echo
   echo "== plan standard =="
   "$APP/Contents/MacOS/macfeel" --plan standard

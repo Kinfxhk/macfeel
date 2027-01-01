@@ -17,7 +17,8 @@
 set -euo pipefail
 
 VERSION="0.1.0"
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SOURCE="$(realpath "${BASH_SOURCE[0]}")"
+HERE="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 TWEAKS="$HERE/lib/tweaks.conf"
 SPEED="$HERE/lib/speed.conf"
 I18N="$HERE/lib/i18n"
@@ -137,21 +138,31 @@ export_domain() {
 }
 
 # ------------------------------------------------------------------- snapshot ---
-take_snapshot() {
-  local stamp dir
+take_snapshot() (
+  umask 077
+  local stamp dir index=0
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   dir="$SNAP_ROOT/$stamp"
-  mkdir -p "$dir"
+  mkdir -p "$SNAP_ROOT" || die "cannot create $SNAP_ROOT"
+  while ! mkdir "$dir" 2>/dev/null; do
+    [ -d "$dir" ] || die "cannot create $dir"
+    index=$((index + 1))
+    printf -v dir '%s/%s_%06d' "$SNAP_ROOT" "$stamp" "$index"
+  done
+  # Bash 3.2 may unwind locals before the EXIT trap in a command substitution.
+  trap "$(printf 'rm -rf -- %q' "$dir")" EXIT
   local seen=" "
   while IFS=$'\t' read -r _ _ domain _ _ _ _ _; do
     case "$seen" in *" $domain "*) continue ;; esac
     seen="$seen$domain "
     local name="${domain#-g}"; name="${name:-NSGlobalDomain}"
-    export_domain "$domain" "$dir/$name.plist" || true
+    export_domain "$domain" "$dir/$name.plist" || die "cannot export $domain"
   done < <(read_tweaks)
-  printf '%s\n' "$dir" > "$HOME_DIR/last-snapshot"
+  python3 "$HERE/lib/restore.py" --check "$dir" "$TWEAKS" || die "invalid snapshot"
+  printf '%s\n' "$dir" > "$HOME_DIR/last-snapshot" || die "cannot record snapshot"
+  trap - EXIT
   say "$dir"
-}
+)
 
 # ------------------------------------------------------------------- commands ---
 cmd_list() {
@@ -233,6 +244,7 @@ cmd_apply() {
       printf '  %-9s %-22s %s=%s\n' "$(t cli.set)" "$id" "$key" "$value"
     else
       printf '  %-9s %-22s %s=%s (reads %s)\n' "$(t cli.failed)" "$id" "$key" "$value" "$now" >&2
+      continue
     fi
     changed=$((changed + 1))
     case "$needs" in
@@ -259,13 +271,14 @@ cmd_apply() {
     case "$hints" in *" logout"*) note "$(t cli.needs.logout)" ;; esac
   fi
   note "$(t cli.restore-hint)"
+  [ "$changed" -eq "$count" ]
 }
 
 cmd_restore() {
-  local dir="${1:-}"
+  local dir="${1:-}" LC_ALL=C
   if [ -z "$dir" ]; then
-    dir="$(ls -1d "$SNAP_ROOT"/*/ 2>/dev/null | sort | head -1)"
-    [ -n "$dir" ] || die "$(t cli.no-snapshot)"
+    for dir in "$SNAP_ROOT"/*/; do break; done
+    [ -d "$dir" ] || die "$(t cli.no-snapshot)"
     dir="${dir%/}"
   fi
   [ -d "$dir" ] || die "no such snapshot: $dir"
@@ -273,7 +286,6 @@ cmd_restore() {
   killall Dock 2>/dev/null || true
   killall Finder 2>/dev/null || true
   killall SystemUIServer 2>/dev/null || true
-  say "$(t cli.restored dir="$dir")"
 }
 
 cmd_set() {  # <id> [value] | <id> --unset
@@ -284,8 +296,9 @@ cmd_set() {  # <id> [value] | <id> --unset
   while IFS=$'\t' read -r tid profiles domain key type value needs desc; do
     [ "$tid" = "$id" ] || continue
     found=1
+    take_snapshot >/dev/null
     if [ $unset -eq 1 ]; then
-      defaults delete "$domain" "$key" 2>/dev/null || true
+      python3 "$HERE/lib/restore.py" --unset "$domain" "$key" || die "could not unset $id"
       say "unset $id ($domain $key)"
     else
       local use="$value"; [ -n "$val" ] && use="$val"
@@ -374,6 +387,7 @@ cmd_speed() {  # [1-5] [--dry-run]
       printf '  %-9s %-22s %s=%s\n' "$(t cli.set)" "$id" "$key" "$want2"
     else
       printf '  %-9s %-22s %s=%s (reads %s)\n' "$(t cli.failed)" "$id" "$key" "$want2" "$got" >&2
+      continue
     fi
     changed=$((changed + 1))
     case "$needs" in
@@ -383,7 +397,8 @@ cmd_speed() {  # [1-5] [--dry-run]
   done < "$pending"
 
   say ""
-  say "$(t cli.speed.applied level="$level" count="$changed")"
+  if [ "$changed" -eq "$count" ]; then say "$(t cli.speed.applied level="$level" count="$changed")"
+  else say "$(t cli.changed count="$changed")"; fi
   case "$hints" in *" dock"*) killall Dock 2>/dev/null || true; note "$(t cli.dock)" ;; esac
   if [ -n "$relaunch" ]; then
     say ""
@@ -391,6 +406,7 @@ cmd_speed() {  # [1-5] [--dry-run]
     note "$(t cli.needs.relaunch):$relaunch"
   fi
   note "$(t cli.restore-hint)"
+  [ "$changed" -eq "$count" ]
 }
 
 cmd_doctor() {

@@ -67,7 +67,6 @@ def load_tsv(path: Path):
 DESC = load_tsv(I18N / "desc.tsv")
 NOTES = load_tsv(I18N / "notes.tsv")
 UI = load_tsv(I18N / "ui.tsv")
-_SNAPSHOT_TAKEN = False
 
 
 def t(key: str, lang: str, **kw) -> str:
@@ -357,10 +356,6 @@ class Handler(BaseHTTPRequestHandler):
                 lo, hi = float(rng["min"]), float(rng["max"])
                 if not (lo <= num <= hi):
                     self._send(400, json.dumps({"error": f"value must be between {lo} and {hi}"})); return
-                global _SNAPSHOT_TAKEN
-                if not _SNAPSHOT_TAKEN:
-                    run_cli(["snapshot"], timeout=60, lang=lang)
-                    _SNAPSHOT_TAKEN = True
                 text = ("%g" % num) if tw["type"] == "float" else str(int(num))
                 res = run_cli(["set", tid, text], timeout=30, lang=lang)
             elif self.path == "/api/toggle":

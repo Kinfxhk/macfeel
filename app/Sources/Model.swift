@@ -34,7 +34,8 @@ enum TweakValue: Equatable {
     }
 
     static func trim(_ d: Double) -> String {
-        if d == d.rounded() { return String(Int(d)) }
+        if let i = Int(exactly: d) { return String(i) }
+        guard d.isFinite else { return String(d) }
         var s = String(format: "%.3f", d)
         while s.hasSuffix("0") { s.removeLast() }
         if s.hasSuffix(".") { s.removeLast() }
@@ -70,38 +71,46 @@ enum TweakValue: Equatable {
         }
     }
 
-    static func parseCanonical(_ raw: String, type: TweakType) -> TweakValue? {
-        switch type {
-        case .bool: return .bool(raw == "1" || raw.lowercased() == "true")
-        case .int: return Int(raw).map(TweakValue.int)
-        case .float: return Double(raw).map(TweakValue.double)
-        case .string: return .string(raw)
+    var type: TweakType {
+        switch self {
+        case .bool: return .bool
+        case .int: return .int
+        case .double: return .float
+        case .string: return .string
         }
     }
 
     static func from(_ any: Any) -> TweakValue? {
         if let n = any as? NSNumber {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
-            let d = n.doubleValue
-            if d == d.rounded(), abs(d) < 9e15 { return .int(Int(d)) }
-            return .double(d)
+            if CFNumberIsFloatType(n) { return .double(n.doubleValue) }
+            return Int(exactly: n).map(TweakValue.int)
         }
         if let s = any as? String { return .string(s) }
         return nil
     }
 
+    var boolean: Bool? {
+        switch self {
+        case .bool(let b): return b
+        case .int(1), .string("1"): return true
+        case .int(0), .string("0"): return false
+        default: return nil
+        }
+    }
+
     /// Drift detection: bool(true) and int(1) are the same setting to macOS,
     /// and "~/Pictures" vs the expanded path is the same location.
     func matches(_ other: TweakValue) -> Bool {
+        if case .int(let a) = self, case .int(let b) = other { return a == b }
         if let a = number, let b = other.number { return abs(a - b) < 0.0005 }
         switch (self, other) {
-        case (.bool(let a), .string(let b)): return (a ? "1" : "0") == b
-        case (.string(let a), .bool(let b)): return a == (b ? "1" : "0")
+        case (.bool(let a), _): return a == other.boolean
+        case (_, .bool(let b)): return boolean == b
         case (.string(let a), .string(let b)):
             let ea = (a as NSString).expandingTildeInPath
             let eb = (b as NSString).expandingTildeInPath
             return ea == eb
-        case (.bool(let a), .bool(let b)): return a == b
         default: return false
         }
     }

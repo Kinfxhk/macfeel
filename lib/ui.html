@@ -282,9 +282,7 @@ function fill(tpl, vars) {
 }
 
 async function api(path, body) {
-  const sep = path.includes("?") ? "&" : "?";
-  const url = path.startsWith("/api/state") ? `${path}${sep}lang=${lang()}` : path;
-  const r = await fetch(url, body ? {method: "POST", headers: {"Content-Type": "application/json"},
+  const r = await fetch(path, body ? {method: "POST", headers: {"Content-Type": "application/json"},
                                      body: JSON.stringify({...body, lang: lang()})} : {});
   return r.json();
 }
@@ -480,7 +478,7 @@ function render() {
         show("…");
         const r = await api("/api/set", {id: t.id, value: sl.value});
         if (r.state) { STATE = r.state; render(); }
-        show(r.out || "");
+        show(r.error || r.out || "");
       };
     }
     rows.appendChild(row);
@@ -493,7 +491,15 @@ function render() {
 async function toggle(id) {
   show("…");
   const r = await api("/api/toggle", {id});
-  STATE = r.state; render(); show(r.out || "");
+  if (r.state) { STATE = r.state; render(); }
+  show(r.error || r.out || "");
+}
+
+async function restore() {
+  show("…");
+  const r = await api("/api/restore", {});
+  if (r.state) { STATE = r.state; render(); }
+  show(r.error || r.out || "");
 }
 
 function sliderEnds(t) {

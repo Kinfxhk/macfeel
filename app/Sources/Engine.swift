@@ -49,19 +49,23 @@ final class Engine: ObservableObject {
 
     // MARK: reading
 
-    func refresh() {
+    private func readDomains(for tweaks: [Tweak]) -> [String: [String: Any]] {
         var next: [String: [String: Any]] = [:]
-        for domain in Set(catalog.tweaks.map(\.effectiveDomain)) {
+        for domain in Set(tweaks.map(\.effectiveDomain)) {
             next[domain] = backend.exportDomain(domain)
         }
-        cache = next
+        return next
+    }
+
+    func refresh() {
+        cache = readDomains(for: catalog.tweaks)
         revision += 1
     }
 
     func value(for tweak: Tweak) -> TweakValue? {
         // Rows outside the catalogue (the probe used by --selftest) are read live.
         if cache[tweak.effectiveDomain] == nil {
-            return backend.exportDomain(tweak.effectiveDomain)[tweak.key].flatMap(TweakValue.from)
+            return backend.exportDomain(tweak.effectiveDomain)?[tweak.key].flatMap(TweakValue.from)
         }
         guard let raw = cache[tweak.effectiveDomain]?[tweak.key] else { return nil }
         return TweakValue.from(raw)
@@ -88,12 +92,16 @@ final class Engine: ObservableObject {
         var result = ApplyResult()
         guard !changes.isEmpty else { return result }
 
-        _ = takeSnapshot()
+        guard takeSnapshot() != nil else {
+            result.failed = changes.map(\.id)
+            return result
+        }
 
+        var written: [Change] = []
         for change in changes {
             do {
                 try backend.write(change.tweak, change.to)
-                result.changed += 1
+                written.append(change)
             } catch {
                 result.failed.append(change.tweak.id)
             }
@@ -101,12 +109,13 @@ final class Engine: ObservableObject {
         refresh()
 
         // A write can report success and still not land — re-read to be sure.
-        for change in changes where !matchesTarget(change.tweak) {
-            result.stillDifferent.append(change.tweak.id)
-        }
-
         var hints: [String] = []
-        for change in changes {
+        for change in written {
+            guard value(for: change.tweak)?.matches(change.to) == true else {
+                result.stillDifferent.append(change.id)
+                continue
+            }
+            result.changed += 1
             let h = change.tweak.needs
             if ["dock", "finder", "uiserver"].contains(h), !hints.contains(h) { hints.append(h) }
         }
@@ -129,13 +138,24 @@ final class Engine: ObservableObject {
 
     // MARK: single row
 
-    func applyRow(_ tweak: Tweak, value: TweakValue) {
-        apply([Change(tweak: tweak, from: self.value(for: tweak), to: value)])
+    @discardableResult
+    func applyRow(_ tweak: Tweak, value: TweakValue) -> Bool {
+        apply([Change(tweak: tweak, from: self.value(for: tweak), to: value)]).changed == 1
     }
 
     func revertRow(_ tweak: Tweak) {
-        backend.delete(tweak)
+        guard takeSnapshot() != nil else { return }
+        if cache[tweak.effectiveDomain]?[tweak.key] != nil {
+            do { try backend.delete(tweak) } catch {
+                status = "還原失敗：\(tweak.label)"
+                return
+            }
+        }
         refresh()
+        guard let domain = cache[tweak.effectiveDomain], domain[tweak.key] == nil else {
+            status = "還原失敗：\(tweak.label)"
+            return
+        }
         status = "已還原 \(tweak.label)"
     }
 
@@ -153,47 +173,70 @@ final class Engine: ObservableObject {
 
     @discardableResult
     func takeSnapshot(tweaks: [Tweak]? = nil) -> URL? {
-        let entries = (tweaks ?? catalog.tweaks).map { tw in
-            SnapshotEntry(id: tw.id, domain: tw.domain, key: tw.key, type: tw.type.rawValue,
-                          value: value(for: tw)?.canonical)
+        let rows = tweaks ?? catalog.tweaks
+        let domains = readDomains(for: rows)
+        var entries: [SnapshotEntry] = []
+        for tw in rows {
+            let raw = domains[tw.effectiveDomain]?[tw.key]
+            let value = raw.flatMap(TweakValue.from)
+            guard domains[tw.effectiveDomain] != nil, raw == nil || value != nil else {
+                status = "無法備份 \(tw.label)，未更改設定"
+                return nil
+            }
+            entries.append(SnapshotEntry(id: tw.id, domain: tw.domain, key: tw.key,
+                                         type: (value?.type ?? tw.type).rawValue, value: value?.canonical))
+        }
+        if tweaks == nil {
+            cache = domains
+            revision += 1
         }
         let snap = Snapshot(createdAt: Date(), entries: entries)
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
-        let name = fmt.string(from: snap.createdAt).replacingOccurrences(of: ":", with: "-") + ".json"
-        let dir = snapshotDir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent(name)
+        let name = fmt.string(from: snap.createdAt).replacingOccurrences(of: ":", with: "-")
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         enc.dateEncodingStrategy = .iso8601
-        guard let data = try? enc.encode(snap) else { return nil }
-        try? data.write(to: url)
-        return url
+        do {
+            try FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+            let data = try enc.encode(snap)
+            // Preserve chronological filename order, including legacy second-only names.
+            var index = 0
+            while true {
+                let suffix = index == 0 ? "" : String(format: "_%06d", index)
+                let url = snapshotDir.appendingPathComponent(name + suffix + ".json")
+                do {
+                    try data.write(to: url, options: .withoutOverwriting)
+                    return url
+                } catch CocoaError.fileWriteFileExists {
+                    index += 1
+                }
+            }
+        } catch {
+            status = "建立快照失敗，未更改設定：\(error.localizedDescription)"
+            return nil
+        }
     }
 
     func latestSnapshot() -> (URL, Snapshot)? {
-        snapshots().last
+        snapshot(latest: true)
     }
 
     /// The snapshot taken before macfeel first changed anything here.
     func earliestSnapshot() -> (URL, Snapshot)? {
-        snapshots().first
+        snapshot(latest: false)
     }
 
-    private func snapshots() -> [(URL, Snapshot)] {
+    private func snapshot(latest: Bool) -> (URL, Snapshot)? {
         let dir = snapshotDir
-        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return [] }
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
         let sorted = files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        var out: [(URL, Snapshot)] = []
-        for url in sorted {
-            if let data = try? Data(contentsOf: url) {
-                let dec = JSONDecoder()
-                dec.dateDecodingStrategy = .iso8601
-                if let snap = try? dec.decode(Snapshot.self, from: data) { out.append((url, snap)) }
-            }
-        }
-        return out
+        // A damaged backup must not silently select a different restore point.
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        guard let url = latest ? sorted.last : sorted.first,
+              let snap = try? dec.decode(Snapshot.self, from: Data(contentsOf: url)) else { return nil }
+        return (url, snap)
     }
 
     @discardableResult
@@ -205,33 +248,66 @@ final class Engine: ObservableObject {
 
     @discardableResult
     private func restore(_ found: (URL, Snapshot)?, label: String) -> Int {
-        guard let (url, snap) = found else {
-            status = "沒有任何快照"
+        guard let (_, snap) = found else {
+            status = "找不到或無法讀取\(label)快照"
+            return 0
+        }
+        var plan: [(Tweak, TweakValue?)] = []
+        for entry in snap.entries {
+            // Only an absent value authorizes a delete. Validate before the first write.
+            guard let type = TweakType(rawValue: entry.type) else {
+                status = "快照類型無效：\(entry.id)"
+                return 0
+            }
+            let value = entry.value.flatMap { TweakValue.parse($0, type: type) }
+            guard entry.value == nil || value != nil else {
+                status = "快照數值無效：\(entry.id)"
+                return 0
+            }
+            let row = catalog.tweaks.first { $0.domain == entry.domain && $0.key == entry.key }
+            let tw = Tweak(id: entry.id, profiles: [], domain: entry.domain, key: entry.key,
+                           type: type, value: value ?? .string(""), needs: row?.needs ?? "-", label: entry.id)
+            plan.append((tw, value))
+        }
+        let before = readDomains(for: plan.map(\.0))
+        guard plan.allSatisfy({ before[$0.0.effectiveDomain] != nil }) else {
+            status = "無法讀取目前設定，未還原快照"
             return 0
         }
         var count = 0
-        let byID = Dictionary(uniqueKeysWithValues: catalog.tweaks.map { ($0.id, $0) })
-        for entry in snap.entries {
-            // Entries carry their own domain/key/type so a snapshot still restores
-            // after a tweak is renamed or dropped from the table.
-            let tw = byID[entry.id] ?? Tweak(id: entry.id, profiles: [], domain: entry.domain,
-                                             key: entry.key,
-                                             type: TweakType(rawValue: entry.type) ?? .string,
-                                             value: .string(""), needs: "-", label: entry.id)
-            if let raw = entry.value, let v = TweakValue.parseCanonical(raw, type: tw.type) {
-                if (try? backend.write(tw, v)) != nil { count += 1 }
-            } else {
-                backend.delete(tw)
+        var written: [(Tweak, TweakValue?)] = []
+        for (tw, value) in plan {
+            let raw = before[tw.effectiveDomain]?[tw.key]
+            let unchanged = value.map { raw.flatMap(TweakValue.from) == $0 } ?? (raw == nil)
+            if unchanged {
                 count += 1
+                continue
             }
+            do {
+                if let value { try backend.write(tw, value) }
+                else { try backend.delete(tw) }
+                written.append((tw, value))
+            } catch { continue }
         }
-        for hint in ["dock", "finder", "uiserver"] where backend.canRestartShell {
+        cache = readDomains(for: catalog.tweaks + written.map(\.0))
+        revision += 1
+        var hints: Set<String> = []
+        for (tw, value) in written {
+            guard let domain = cache[tw.effectiveDomain] else { continue }
+            if let value {
+                guard let actual = domain[tw.key].flatMap(TweakValue.from),
+                      actual.type == value.type, actual.matches(value) else { continue }
+            } else if domain[tw.key] != nil { continue }
+            count += 1
+            hints.insert(tw.needs)
+        }
+        for hint in ["dock", "finder", "uiserver"] where backend.canRestartShell && hints.contains(hint) {
             _ = backend.restart(hint)
         }
-        refresh()
         let fmt = DateFormatter()
         fmt.dateFormat = "MM-dd HH:mm"
         status = "由 \(label)快照（\(fmt.string(from: snap.createdAt))）還原 \(count) 項"
+        if count < plan.count { status += " · 失敗 \(plan.count - count) 項" }
         return count
     }
 
@@ -257,13 +333,13 @@ final class Engine: ObservableObject {
 
         // 1. write + read back through the backend's own export
         try? backend.write(probe, .double(0.5))
-        let readBack = backend.exportDomain(probe.effectiveDomain)[probe.key].flatMap(TweakValue.from)
+        let readBack = backend.exportDomain(probe.effectiveDomain)?[probe.key].flatMap(TweakValue.from)
         check("roundtrip.write", readBack?.matches(.double(0.5)) ?? false, "read=\(readBack?.display ?? "nil")")
 
         // 2. every type survives
         for value in [TweakValue.int(7), .bool(true), .string("scale"), .double(0.15)] {
             try? backend.write(probe, value)
-            let got = backend.exportDomain(probe.effectiveDomain)[probe.key].flatMap(TweakValue.from)
+            let got = backend.exportDomain(probe.effectiveDomain)?[probe.key].flatMap(TweakValue.from)
             check("roundtrip.\(value.canonical)", got?.matches(value) ?? false, "read=\(got?.display ?? "nil")")
         }
 
@@ -290,12 +366,12 @@ final class Engine: ObservableObject {
         check("snapshot.canonical", canonicalOK, debugDetail)
         try? backend.write(probe, .double(9.5))
         let restored = engine.restoreLatest()
-        let afterRestore = backend.exportDomain(probe.effectiveDomain)[probe.key].flatMap(TweakValue.from)
+        let afterRestore = backend.exportDomain(probe.effectiveDomain)?[probe.key].flatMap(TweakValue.from)
         check("restore", afterRestore?.matches(.double(0.15)) ?? false, "restored=\(restored) read=\(afterRestore?.display ?? "nil")")
 
         // 4. delete leaves the key absent
-        backend.delete(probe)
-        check("delete", backend.exportDomain(probe.effectiveDomain)[probe.key] == nil)
+        try? backend.delete(probe)
+        check("delete", backend.exportDomain(probe.effectiveDomain).map { $0[probe.key] == nil } == true)
 
         // 5. catalogue reads: every tweak resolves without crashing (read-only)
         var present = 0
