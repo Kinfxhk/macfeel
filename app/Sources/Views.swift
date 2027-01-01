@@ -160,7 +160,7 @@ struct RootView: View {
                 Text(catalog.t("ui.footer")).font(.caption2).foregroundStyle(Palette.muted).lineLimit(2)
             }
             Spacer()
-            Button("快照") { engine.takeSnapshot(); engine.note("已建立快照") }
+            Button("快照") { if engine.takeSnapshot() != nil { engine.note("已建立快照") } }
                 .buttonStyle(.plain).font(.caption).foregroundStyle(Palette.ink)
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .overlay(Capsule().stroke(Palette.rule, lineWidth: 1))
@@ -221,7 +221,7 @@ struct RowView: View {
                 Spacer(minLength: 12)
                 control.frame(width: controlWidth)
                 if dirty {
-                    Button("套用") { engine.applyRow(tweak, value: shown); pending = nil }
+                    Button("套用") { if engine.applyRow(tweak, value: shown) { pending = nil } }
                         .buttonStyle(.plain)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Palette.accent)
@@ -232,6 +232,7 @@ struct RowView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 9)
         .background(dirty ? Palette.accent.opacity(0.05) : Color.clear)
+        .onChange(of: current) { pending = nil }
     }
 
     private var controlWidth: CGFloat {
@@ -261,7 +262,7 @@ struct RowView: View {
         switch tweak.type {
         case .bool:
             Toggle("", isOn: Binding(
-                get: { if case .bool(let b) = shown { return b } else { return false } },
+                get: { shown.boolean ?? false },
                 set: { pending = .bool($0) }))
             .toggleStyle(.switch).labelsHidden()
         case .string:

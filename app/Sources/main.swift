@@ -55,19 +55,20 @@ let exitCode: Int32? = MainActor.assumeIsolated {
         let probe = Tweak(id: "write.probe", profiles: [], domain: "com.apple.dock",
                           key: "macfeelWriteProbe", type: .string, value: .string("1"),
                           needs: "-", label: "probe")
-        backend.delete(probe)
+        try? backend.delete(probe)
         try? backend.write(probe, .string("1"))
-        let landed = backend.exportDomain("com.apple.dock")["macfeelWriteProbe"].flatMap(TweakValue.from)
+        let landed = backend.exportDomain("com.apple.dock")?["macfeelWriteProbe"].flatMap(TweakValue.from)
         // MACFEEL_KEEP_PROBE=1 leaves the key behind so an unsandboxed shell can
         // read the real plist — the only way to prove a sandboxed write escaped
         // its container.
         if ProcessInfo.processInfo.environment["MACFEEL_KEEP_PROBE"] != "1" {
-            backend.delete(probe)
+            try? backend.delete(probe)
         }
-        let clean = backend.exportDomain("com.apple.dock")["macfeelWriteProbe"] == nil
-        print("\(landed?.matches(.string("1")) == true ? "PASS" : "FAIL")\tcom.apple.dock write\tread=\(landed?.display ?? "nil")")
+        let clean = backend.exportDomain("com.apple.dock").map { $0["macfeelWriteProbe"] == nil } == true
+        let matched = landed == probe.value
+        print("\(matched ? "PASS" : "FAIL")\tcom.apple.dock write\tread=\(landed?.display ?? "nil")")
         print("\(clean ? "PASS" : "FAIL")\tcom.apple.dock cleanup")
-        return (landed != nil && clean) ? 0 : 1
+        return (matched && clean) ? 0 : 1
     }
 
     if let i = arguments.firstIndex(of: "--plan"), i + 1 < arguments.count {

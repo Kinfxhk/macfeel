@@ -5,3 +5,4 @@ __pycache__/
 app/build/
 app/Assets/AppIcon.iconset/
 app/Assets/icon-[0-9]*.png
+app/.build/

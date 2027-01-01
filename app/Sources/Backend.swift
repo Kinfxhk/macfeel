@@ -23,9 +23,10 @@ protocol PreferencesBackend {
     var canRestartShell: Bool { get }
     var name: String { get }
 
-    func exportDomain(_ domain: String) -> [String: Any]
+    /// nil means the export failed. An empty dictionary is a valid snapshot.
+    func exportDomain(_ domain: String) -> [String: Any]?
     func write(_ tweak: Tweak, _ value: TweakValue) throws
-    func delete(_ tweak: Tweak)
+    func delete(_ tweak: Tweak) throws
     /// Returns true when the process was actually restarted.
     func restart(_ hint: String) -> Bool
 }
@@ -36,28 +37,24 @@ final class CLIBackend: PreferencesBackend {
     let canRestartShell = true
     var name: String { "defaults" }
 
-    private let defaults = "/usr/bin/defaults"
+    private let defaults: String
 
-    func exportDomain(_ domain: String) -> [String: Any] {
+    init(defaults: String = "/usr/bin/defaults") { self.defaults = defaults }
+
+    func exportDomain(_ domain: String) -> [String: Any]? {
         let args = domain == ".GlobalPreferences" ? ["export", "-g", "-"] : ["export", domain, "-"]
-        let out = run(args)
-        guard let data = out.data(using: .utf8), !data.isEmpty,
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return [:] }
-        return plist
+        guard let data = try? run(args, export: true) else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
     func write(_ tweak: Tweak, _ value: TweakValue) throws {
         var args = ["write", tweak.isGlobal ? "-g" : tweak.domain, tweak.key]
         args += value.defaultsArguments
-        let result = runCapturing(args)
-        if result.status != 0 {
-            throw PreferencesError(message: result.stderr.isEmpty ? "defaults write failed (\(result.status))" : result.stderr)
-        }
+        try run(args)
     }
 
-    func delete(_ tweak: Tweak) {
-        _ = run(["delete", tweak.isGlobal ? "-g" : tweak.domain, tweak.key])
+    func delete(_ tweak: Tweak) throws {
+        try run(["delete", tweak.isGlobal ? "-g" : tweak.domain, tweak.key])
     }
 
     func restart(_ hint: String) -> Bool {
@@ -72,24 +69,23 @@ final class CLIBackend: PreferencesBackend {
         return app.terminate()
     }
 
-    private func run(_ args: [String]) -> String {
-        runCapturing(args).stdout
-    }
-
-    private func runCapturing(_ args: [String]) -> (status: Int32, stdout: String, stderr: String) {
+    @discardableResult
+    private func run(_ args: [String], export: Bool = false) throws -> Data {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: defaults)
         p.arguments = args
-        let o = Pipe(), e = Pipe()
-        p.standardOutput = o
-        p.standardError = e
-        do { try p.run() } catch { return (-1, "", error.localizedDescription) }
-        let od = o.fileHandleForReading.readDataToEndOfFile()
-        let ed = e.fileHandleForReading.readDataToEndOfFile()
+        // Only one stream is needed. A second undrained pipe can block defaults.
+        let pipe = Pipe()
+        p.standardOutput = export ? pipe : FileHandle.nullDevice
+        p.standardError = export ? FileHandle.nullDevice : pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (p.terminationStatus,
-                String(data: od, encoding: .utf8) ?? "",
-                (String(data: ed, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        guard p.terminationStatus == 0 else {
+            let detail = export ? "" : String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw PreferencesError(message: detail.isEmpty ? "defaults failed (\(p.terminationStatus))" : detail)
+        }
+        return data
     }
 }
 
@@ -103,26 +99,27 @@ final class CFBackend: PreferencesBackend {
         tweak.isGlobal ? kCFPreferencesAnyApplication : (tweak.domain as CFString)
     }
 
-    func exportDomain(_ domain: String) -> [String: Any] {
+    func exportDomain(_ domain: String) -> [String: Any]? {
         let app = domain == ".GlobalPreferences" ? kCFPreferencesAnyApplication : (domain as CFString)
-        let all = CFPreferencesCopyMultiple(nil, app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String: Any]
-        return all ?? [:]
+        return CFPreferencesCopyMultiple(nil, app, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? [String: Any]
     }
 
     func write(_ tweak: Tweak, _ value: TweakValue) throws {
         CFPreferencesSetValue(tweak.key as CFString, value.preferencesObject as CFTypeRef,
                               appID(tweak), kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        if !CFPreferencesSynchronize(appID(tweak), kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
-            // Synchronize returns false when nothing was written or the write was refused;
-            // the caller verifies by re-reading, which is the only trustworthy signal.
-            return
-        }
+        try synchronize(tweak)
     }
 
-    func delete(_ tweak: Tweak) {
+    func delete(_ tweak: Tweak) throws {
         CFPreferencesSetValue(tweak.key as CFString, nil, appID(tweak),
                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        _ = CFPreferencesSynchronize(appID(tweak), kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        try synchronize(tweak)
+    }
+
+    private func synchronize(_ tweak: Tweak) throws {
+        if !CFPreferencesSynchronize(appID(tweak), kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
+            throw PreferencesError(message: "CFPreferencesSynchronize failed for \(tweak.key)")
+        }
     }
 
     func restart(_ hint: String) -> Bool { false }
