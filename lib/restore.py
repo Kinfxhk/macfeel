@@ -11,6 +11,7 @@ import plistlib
 import subprocess
 import sys
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 
 def load_rows(conf: Path):
@@ -26,31 +27,45 @@ def load_rows(conf: Path):
     return rows
 
 
-def snapshot_value(snap: Path, domain: str, key: str):
-    name = "NSGlobalDomain" if domain == "-g" else domain
-    path = snap / f"{name}.plist"
-    if not path.exists():
-        return (False, None)
-    with path.open("rb") as f:
-        data = plistlib.load(f)
-    if key in data:
-        return (True, data[key])
-    return (False, None)
+def load_snapshot(snap: Path, rows):
+    # A missing file is not evidence that every key in the domain was absent.
+    domains = {}
+    for _, domain, key, _, _ in rows:
+        if domain not in domains:
+            name = "NSGlobalDomain" if domain == "-g" else domain
+            path = snap / f"{name}.plist"
+            with path.open("rb") as f:
+                domains[domain] = plistlib.load(f)
+            if not isinstance(domains[domain], dict):
+                raise ValueError(f"expected a dictionary in {path}")
+        data = domains[domain]
+        if key in data and not isinstance(data[key], (bool, int, float, str)):
+            raise ValueError(f"unsupported value for {domain} {key}")
+    return domains
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: restore.py <snapshot-dir> <tweaks.conf>", file=sys.stderr)
+    check = sys.argv[1:2] == ["--check"]
+    if len(sys.argv) != (4 if check else 3):
+        print("usage: restore.py [--check] <snapshot-dir> <tweaks.conf>", file=sys.stderr)
         return 2
-    snap = Path(sys.argv[1])
-    rows = load_rows(Path(sys.argv[2]))
-    if not snap.is_dir():
-        print(f"no such snapshot: {snap}", file=sys.stderr)
+    snap = Path(sys.argv[-2])
+    try:
+        rows = load_rows(Path(sys.argv[-1]))
+        if not rows:
+            raise ValueError("no tweaks to restore")
+        domains = load_snapshot(snap, rows)
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError) as exc:
+        print(f"invalid snapshot {snap}: {exc}", file=sys.stderr)
         return 1
+    if check:
+        return 0
 
     changed = 0
+    failed = False
     for tid, domain, key, typ, value in rows:
-        present, saved = snapshot_value(snap, domain, key)
+        present = key in domains[domain]
+        saved = domains[domain].get(key)
         if present:
             if isinstance(saved, bool):
                 cmd = ["defaults", "write", domain, key, "-bool", "true" if saved else "false"]
@@ -67,12 +82,13 @@ def main() -> int:
             changed += 1
             what = "deleted" if not present else f"{key}={saved}"
             print(f"  restored {tid:<22} {what}")
-        elif "does not exist" in (res.stderr or ""):
+        elif not present and "does not exist" in (res.stderr or ""):
             pass  # already absent, nothing to undo
         else:
+            failed = True
             print(f"  FAILED   {tid:<22} {(res.stderr or '').strip()}", file=sys.stderr)
     print(f"restored {changed} keys from {snap}")
-    return 0
+    return int(failed)
 
 
 if __name__ == "__main__":
