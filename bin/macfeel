@@ -298,7 +298,7 @@ cmd_set() {  # <id> [value] | <id> --unset
     found=1
     take_snapshot >/dev/null
     if [ $unset -eq 1 ]; then
-      defaults delete "$domain" "$key" || die "could not unset $id"
+      python3 "$HERE/lib/restore.py" --unset "$domain" "$key" || die "could not unset $id"
       say "unset $id ($domain $key)"
     else
       local use="$value"; [ -n "$val" ] && use="$val"

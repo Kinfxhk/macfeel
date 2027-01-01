@@ -8,6 +8,7 @@ the keys macfeel owns — writing the snapshot value when the key was there, del
 the snapshot did not have it.
 """
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -44,10 +45,28 @@ def load_snapshot(snap: Path, rows):
     return domains
 
 
+def delete_key(domain: str, key: str):
+    """Return None only if defaults reports that the target was already absent."""
+    result = subprocess.run(["defaults", "delete", domain, key], capture_output=True, text=True)
+    if result.returncode and re.search(
+        r"\b(?:does not exist|could not find key|domain \([^)]+\) not found)\b",
+        result.stderr, re.IGNORECASE,
+    ):
+        return None
+    return result
+
+
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--unset":
+        result = delete_key(sys.argv[2], sys.argv[3])
+        if result is not None and result.returncode:
+            print(result.stderr.strip(), file=sys.stderr)
+            return 1
+        return 0
     check = sys.argv[1:2] == ["--check"]
     if len(sys.argv) != (4 if check else 3):
-        print("usage: restore.py [--check] <snapshot-dir> <tweaks.conf>", file=sys.stderr)
+        print("usage: restore.py [--check] <snapshot-dir> <tweaks.conf>\n"
+              "       restore.py --unset <domain> <key>", file=sys.stderr)
         return 2
     snap = Path(sys.argv[-2])
     try:
@@ -75,15 +94,15 @@ def main() -> int:
                 cmd = ["defaults", "write", domain, key, "-float", repr(saved)]
             else:
                 cmd = ["defaults", "write", domain, key, "-string", str(saved)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
         else:
-            cmd = ["defaults", "delete", domain, key]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+            res = delete_key(domain, key)
+            if res is None:
+                continue
         if res.returncode == 0:
             changed += 1
             what = "deleted" if not present else f"{key}={saved}"
             print(f"  restored {tid:<22} {what}")
-        elif not present and "does not exist" in (res.stderr or ""):
-            pass  # already absent, nothing to undo
         else:
             failed = True
             print(f"  FAILED   {tid:<22} {(res.stderr or '').strip()}", file=sys.stderr)
